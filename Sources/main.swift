@@ -162,6 +162,7 @@ struct Config {
     var bindings: [Combo: Action] = [:]
     var entries: [(combo: Combo, action: Action)] = []   // file order, duplicates included
     var wrap = true
+    var spare = false   // keep one empty Space ready at the end
     var errors: [String] = []
 
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/spaceyeeter")
@@ -224,6 +225,10 @@ struct Config {
                 config.wrap = ["true", "yes", "on", "1"].contains(sides[1].lowercased())
                 continue
             }
+            if sides[0].lowercased() == "spare" {
+                config.spare = ["true", "yes", "on", "1"].contains(sides[1].lowercased())
+                continue
+            }
             guard let combo = Combo(sides[0]) else { config.errors.append("Line \(number + 1): unknown keys '\(sides[0])'"); continue }
             guard let action = Action(sides[1]) else { config.errors.append("Line \(number + 1): unknown action '\(sides[1])'"); continue }
             config.bindings[combo] = action
@@ -233,9 +238,9 @@ struct Config {
     }
 
     /// Rewrites the file from the Settings window. Keeps the comment header; drops hand-written comments.
-    static func write(wrap: Bool, entries: [(combo: Combo, action: Action)]) throws {
+    static func write(wrap: Bool, spare: Bool, entries: [(combo: Combo, action: Action)]) throws {
         let header = defaultText.components(separatedBy: "\n").prefix { $0.hasPrefix("#") }.joined(separator: "\n")
-        var text = header + "\n\nwrap = \(wrap)\n\n"
+        var text = header + "\n\nwrap = \(wrap)\nspare = \(spare)\n\n"
         for entry in entries { text += "\(entry.combo.text) = \(entry.action.configText)\n" }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
@@ -272,13 +277,344 @@ enum SkyLight {
     }
 
     private static func cursorDisplayUUID() -> String? {
-        guard let location = CGEvent(source: nil)?.location else { return nil }
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(cursorDisplayID())?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    static func cursorDisplayID() -> CGDirectDisplayID {
+        guard let location = CGEvent(source: nil)?.location else { return CGMainDisplayID() }
         var id: CGDirectDisplayID = 0
         var count: UInt32 = 0
         CGGetDisplaysWithPoint(location, 1, &id, &count)
-        if count == 0 { id = CGMainDisplayID() }
-        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
-        return CFUUIDCreateString(nil, uuid) as String
+        return count == 0 ? CGMainDisplayID() : id
+    }
+
+    struct SpaceInfo {
+        let id: UInt64
+        let isFullscreen: Bool   // a full-screen app's own Space
+    }
+
+    /// Like cursorDisplay(), but says which Spaces are full-screen apps.
+    static func cursorDisplaySpaces() -> (spaces: [SpaceInfo], current: Int)? {
+        guard let raw = managedDisplaySpacesFn?(connection)?.takeRetainedValue() as? [[String: Any]] else { return nil }
+        let cursorUUID = cursorDisplayUUID()
+        guard let dict = raw.first(where: { ($0["Display Identifier"] as? String) == cursorUUID }) ?? raw.first,
+              let list = dict["Spaces"] as? [[String: Any]] else { return nil }
+        let spaces = list.compactMap { entry -> SpaceInfo? in
+            guard let id = (entry["id64"] as? NSNumber)?.uint64Value else { return nil }
+            return SpaceInfo(id: id, isFullscreen: (entry["type"] as? NSNumber)?.intValue == 4)
+        }
+        guard let currentID = ((dict["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value,
+              let current = spaces.firstIndex(where: { $0.id == currentID }) else { return nil }
+        return (spaces, current)
+    }
+
+    private typealias SpacesForWindows = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private static let spacesForWindowsFn = symbol("SLSCopySpacesForWindows", SpacesForWindows.self)
+
+    /// Ids of Spaces that hold at least one normal window (window bounds need no Screen Recording).
+    /// nil when it can't tell, so callers never treat an unknown Space as empty.
+    static func occupiedSpaces() -> Set<UInt64>? {
+        guard let spacesFor = spacesForWindowsFn,
+              let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        var occupied = Set<UInt64>()
+        for entry in info {
+            guard (entry[kCGWindowLayer as String] as? Int) == 0,
+                  (entry[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+                  let id = entry[kCGWindowNumber as String] as? CGWindowID,
+                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width >= 60, rect.height >= 40,
+                  let spaces = spacesFor(connection, 0x7, [NSNumber(value: id)] as CFArray)?.takeRetainedValue() as? [NSNumber]
+            else { continue }
+            occupied.formUnion(spaces.map(\.uint64Value))
+        }
+        return occupied
+    }
+}
+
+// MARK: - Adding and removing Spaces (drives Mission Control's own buttons via Accessibility)
+
+/// macOS has no API for this. Mission Control's Spaces bar has an "add desktop" button and a remove
+/// action on each desktop, reachable through the Dock's accessibility tree, so: open Mission Control,
+/// press, close. It shows Mission Control for about half a second.
+enum MissionControl {
+    private static let queue = DispatchQueue(label: "spaceyeeter.missioncontrol")
+    /// Main thread only.
+    private(set) static var busy = false
+
+    static func addSpace(done: @escaping (Bool) -> Void = { _ in }) {
+        run("add", act: { bar in
+            guard let button = children(bar).first(where: { identifier($0) == "mc.spaces.add" }) else { return false }
+            return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+        }, check: { before, after in after == before + 1 }, completion: done)
+    }
+
+    static func removeSpace(id: UInt64, done: @escaping (Bool) -> Void = { _ in }) {
+        run("remove", act: { bar in
+            guard let index = SkyLight.cursorDisplaySpaces()?.spaces.firstIndex(where: { $0.id == id }),
+                  let list = children(bar).first(where: { identifier($0) == "mc.spaces.list" }) else { return false }
+            let items = children(list)
+            guard index < items.count else { return false }
+            return AXUIElementPerformAction(items[index], "AXRemoveDesktop" as CFString) == .success
+        }, check: { before, after in after == before - 1 }, completion: done)
+    }
+
+    private static func run(_ what: String, act: @escaping (AXUIElement) -> Bool,
+                            check: @escaping (Int, Int) -> Bool, completion: @escaping (Bool) -> Void) {
+        guard !busy else { log("mission control: busy, skipped \(what)"); completion(false); return }
+        guard AXIsProcessTrusted() else { log("mission control: no Accessibility, skipped \(what)"); completion(false); return }
+        busy = true
+        let displayID = SkyLight.cursorDisplayID()
+        queue.async {
+            let before = SkyLight.cursorDisplaySpaces()?.spaces.count ?? 0
+            let start = Date()
+            func ms() -> Int { Int(Date().timeIntervalSince(start) * 1000) }
+            var acted = false
+            toggle()
+            var phases = ""
+            if let bar = spacesBar(displayID: displayID) {
+                phases += "open \(ms()) ms"
+                acted = act(bar)
+                if acted { usleep(1_000) }   // the Dock registers the press almost at once
+                phases += ", pressed \(ms()) ms"
+            } else {
+                log("mission control: Spaces bar not found. Dock tree:\n" + dump())
+            }
+            close()
+            phases += ", closed \(ms()) ms"
+            var after = before
+            for _ in 0..<20 {   // the Space list updates once Mission Control has closed
+                after = SkyLight.cursorDisplaySpaces()?.spaces.count ?? before
+                if check(before, after) { break }
+                usleep(25_000)
+            }
+            let ok = acted && check(before, after)
+            log("mission control: \(what) \(ok ? "done" : "FAILED") in \(ms()) ms (\(phases)), Spaces \(before) -> \(after)")
+            DispatchQueue.main.async { busy = false; completion(ok) }
+        }
+    }
+
+    private typealias DockNotify = @convention(c) (CFString, Int32) -> Void
+    private static let dockNotify: DockNotify? = {
+        guard let handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY),
+              let pointer = dlsym(handle, "CoreDockSendNotification") else { return nil }
+        return unsafeBitCast(pointer, to: DockNotify.self)
+    }()
+
+    /// Shows Mission Control, or hides it when shown. Asks the Dock directly; launching the
+    /// Mission Control app does the same but costs a process launch each time.
+    private static func toggle() {
+        if let dockNotify {
+            dockNotify("com.apple.expose.awake" as CFString, 0)
+            return
+        }
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-a", "Mission Control"]
+        try? open.run()
+        open.waitUntilExit()
+    }
+
+    private static func close() {
+        guard isOpen else { return }
+        toggle()
+        for _ in 0..<40 where isOpen { usleep(15_000) }
+        if isOpen {   // last resort: Escape
+            for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap) }
+        }
+    }
+
+    private static var dock: AXUIElement? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
+            .map { AXUIElementCreateApplication($0.processIdentifier) }
+    }
+
+    private static var isOpen: Bool {
+        guard let dock else { return false }
+        return children(dock).contains { identifier($0) == "mc" }
+    }
+
+    /// The Spaces bar for the given display, once Mission Control is up.
+    private static func spacesBar(displayID: CGDirectDisplayID) -> AXUIElement? {
+        guard let dock else { return nil }
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if let mc = children(dock).first(where: { identifier($0) == "mc" }) {
+                let displays = children(mc).filter { identifier($0) == "mc.display" }
+                let display = displays.first { onDisplay($0, displayID) } ?? (displays.count == 1 ? displays.first : nil)
+                if let display, let bar = children(display).first(where: { identifier($0) == "mc.spaces" }) { return bar }
+            }
+            usleep(15_000)
+        }
+        return nil
+    }
+
+    private static func onDisplay(_ element: AXUIElement, _ displayID: CGDirectDisplayID) -> Bool {
+        if let id = attribute(element, "AXDisplayID") as? NSNumber { return id.uint32Value == displayID }
+        guard let value = attribute(element, kAXPositionAttribute), CFGetTypeID(value) == AXValueGetTypeID() else { return false }
+        var point = CGPoint.zero
+        AXValueGetValue(value as! AXValue, .cgPoint, &point)
+        return CGDisplayBounds(displayID).contains(point.applying(CGAffineTransform(translationX: 1, y: 1)))
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+        attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+    private static func identifier(_ element: AXUIElement) -> String? {
+        attribute(element, kAXIdentifierAttribute) as? String
+    }
+
+    /// For the log when the layout isn't what we expect (a macOS update may move things).
+    private static func dump() -> String {
+        guard let dock else { return "(no Dock)" }
+        var lines: [String] = []
+        func walk(_ element: AXUIElement, _ depth: Int) {
+            guard depth < 5, lines.count < 80 else { return }
+            let role = attribute(element, kAXRoleAttribute) as? String ?? "?"
+            lines.append(String(repeating: "  ", count: depth) + "\(role) \(identifier(element) ?? "-")")
+            for child in children(element) { walk(child, depth + 1) }
+        }
+        walk(dock, 0)
+        return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Spaces strip in the menu
+
+/// One tile per Space: click to go there, hover for × to remove it, + adds one at the end.
+/// A small bar marks Spaces that have windows.
+final class SpacesStripView: NSView {
+    struct Tile {
+        let id: UInt64
+        let number: Int
+        let isCurrent: Bool
+        let occupied: Bool
+        let removable: Bool
+    }
+
+    var tiles: [Tile] = [] { didSet { resize(); needsDisplay = true } }
+    var onSelect: (Int) -> Void = { _ in }
+    var onAdd: () -> Void = {}
+    var onRemove: (Tile) -> Void = { _ in }
+
+    private var hovered: Int?   // tile index; tiles.count is the + button
+    private let gap: CGFloat = 8
+    private let insets = NSEdgeInsets(top: 10, left: 14, bottom: 8, right: 14)
+    private var tileSize: NSSize { tiles.count > 9 ? NSSize(width: 32, height: 24) : NSSize(width: 40, height: 28) }
+
+    init() { super.init(frame: NSRect(x: 0, y: 0, width: 240, height: 46)) }
+    required init?(coder: NSCoder) { fatalError() }
+    override var isFlipped: Bool { true }
+
+    private func resize() {
+        let slots = CGFloat(tiles.count + 1)
+        let width = insets.left + slots * tileSize.width + (slots - 1) * gap + insets.right
+        setFrameSize(NSSize(width: max(width, 240), height: insets.top + tileSize.height + insets.bottom))
+    }
+
+    private func rect(_ index: Int) -> NSRect {
+        NSRect(x: insets.left + CGFloat(index) * (tileSize.width + gap), y: insets.top, width: tileSize.width, height: tileSize.height)
+    }
+    private func removeRect(_ index: Int) -> NSRect {
+        let tile = rect(index)
+        return NSRect(x: tile.minX - 6, y: tile.minY - 6, width: 15, height: 15)
+    }
+    private func slot(at point: NSPoint) -> Int? {
+        (0...tiles.count).first { rect($0).insetBy(dx: -gap / 2, dy: -8).contains(point) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) { setHovered(slot(at: convert(event.locationInWindow, from: nil))) }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) { setHovered(nil) }
+    private func setHovered(_ index: Int?) {
+        guard index != hovered else { return }
+        hovered = index
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let index = slot(at: point) else { return }
+        let action: () -> Void
+        if index == tiles.count {
+            action = onAdd
+        } else if tiles[index].removable, removeRect(index).insetBy(dx: -3, dy: -3).contains(point) {
+            let tile = tiles[index]
+            action = { [weak self] in self?.onRemove(tile) }
+        } else {
+            let number = tiles[index].number
+            action = { [weak self] in self?.onSelect(number) }
+        }
+        enclosingMenuItem?.menu?.cancelTracking()
+        DispatchQueue.main.async(execute: action)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let accent = NSColor.controlAccentColor
+        for (index, tile) in tiles.enumerated() {
+            let frame = rect(index)
+            let shape = NSBezierPath(roundedRect: frame.insetBy(dx: 0.75, dy: 0.75), xRadius: 6, yRadius: 6)
+            if hovered == index { NSColor.quaternaryLabelColor.setFill(); shape.fill() }
+            (tile.isCurrent ? accent : NSColor.tertiaryLabelColor).setStroke()
+            shape.lineWidth = 1.5
+            shape.stroke()
+
+            let label = NSAttributedString(string: "\(tile.number)", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: tileSize.height > 24 ? 12 : 11, weight: .medium),
+                .foregroundColor: tile.isCurrent ? accent : NSColor.secondaryLabelColor,
+            ])
+            let size = label.size()
+            label.draw(at: NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2 - (tile.occupied ? 2 : 0)))
+
+            if tile.occupied {
+                let bar = NSRect(x: frame.midX - 7, y: frame.maxY - 6, width: 14, height: 2.5)
+                (tile.isCurrent ? accent : NSColor.tertiaryLabelColor).setFill()
+                NSBezierPath(roundedRect: bar, xRadius: 1.25, yRadius: 1.25).fill()
+            }
+
+            if hovered == index && tile.removable {
+                let badge = removeRect(index)
+                NSColor.labelColor.setFill()
+                NSBezierPath(ovalIn: badge).fill()
+                let cross = NSBezierPath()
+                let c = NSPoint(x: badge.midX, y: badge.midY), r: CGFloat = 3
+                cross.move(to: NSPoint(x: c.x - r, y: c.y - r)); cross.line(to: NSPoint(x: c.x + r, y: c.y + r))
+                cross.move(to: NSPoint(x: c.x + r, y: c.y - r)); cross.line(to: NSPoint(x: c.x - r, y: c.y + r))
+                cross.lineWidth = 1.5
+                cross.lineCapStyle = .round
+                NSColor.windowBackgroundColor.setStroke()
+                cross.stroke()
+            }
+        }
+
+        let addFrame = rect(tiles.count)
+        let add = NSBezierPath(roundedRect: addFrame.insetBy(dx: 0.75, dy: 0.75), xRadius: 6, yRadius: 6)
+        if hovered == tiles.count { NSColor.quaternaryLabelColor.setFill(); add.fill() }
+        add.setLineDash([3, 3], count: 2, phase: 0)
+        add.lineWidth = 1.5
+        NSColor.tertiaryLabelColor.setStroke()
+        add.stroke()
+        let plus = NSBezierPath()
+        let c = NSPoint(x: addFrame.midX, y: addFrame.midY), r: CGFloat = 5
+        plus.move(to: NSPoint(x: c.x - r, y: c.y)); plus.line(to: NSPoint(x: c.x + r, y: c.y))
+        plus.move(to: NSPoint(x: c.x, y: c.y - r)); plus.line(to: NSPoint(x: c.x, y: c.y + r))
+        plus.lineWidth = 1.5
+        plus.lineCapStyle = .round
+        NSColor.secondaryLabelColor.setStroke()
+        plus.stroke()
     }
 }
 
@@ -482,7 +818,7 @@ final class Switcher {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     var config = Config()
     let switcher = Switcher()
     var tap: CFMachPort?
@@ -498,6 +834,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let scrollStepDistance: CGFloat = 100    // trackpad points per Space
     let scrollStepCooldown: TimeInterval = 0.3   // minimum time between scroll steps
     var settingsWindow: NSWindow?
+    let strip = SpacesStripView()
+    /// One item for the life of the app: reassigning the strip to a fresh item on every rebuild let
+    /// the discarded menu take the view down with it.
+    lazy var stripItem: NSMenuItem = {
+        let item = NSMenuItem()
+        item.view = strip
+        return item
+    }()
+    var tidyWork: DispatchWorkItem?
+    var tidyPausedUntil = Date.distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let firstRun = !FileManager.default.fileExists(atPath: Config.url.path)
@@ -506,7 +852,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateIndicator()
         // The Dock posts this after every switch, whoever made it (us, a swipe, Mission Control).
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
-                                                          object: nil, queue: .main) { [weak self] _ in self?.updateIndicator() }
+                                                          object: nil, queue: .main) { [weak self] _ in
+            self?.updateIndicator()
+            self?.scheduleTidy(after: 1)
+        }
         // Catches the pointer moving to another display and Spaces being added or removed.
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateIndicator() }
         // Scrolling over the badge steps through Spaces. The badge's window is ours, so a local monitor sees it.
@@ -523,6 +872,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self else { return }
             if self.tap == nil { self.installTap() }
+            self.scheduleTidy(after: 0)   // a window may have landed on the spare Space
             let modified = (try? FileManager.default.attributesOfItem(atPath: Config.url.path))?[.modificationDate] as? Date
             if modified != self.configModified {
                 self.reloadConfig()
@@ -530,6 +880,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if firstRun { openSettings() }
+
+        strip.onSelect = { [weak self] number in
+            guard let self else { return }
+            self.switcher.perform(.index(number), wrap: self.config.wrap)
+        }
+        strip.onAdd = { [weak self] in
+            guard let self else { return }
+            guard self.tap != nil else { self.openAccessibility(); return }
+            MissionControl.addSpace { _ in self.updateIndicator() }
+        }
+        strip.onRemove = { [weak self] tile in self?.removeSpace(tile) }
+    }
+
+    func removeSpace(_ tile: SpacesStripView.Tile) {
+        guard tap != nil else { openAccessibility(); return }
+        if tile.occupied {
+            let alert = NSAlert()
+            alert.messageText = "Remove Space \(tile.number)?"
+            alert.informativeText = "It has windows on it. macOS will move them to a neighbouring Space."
+            alert.addButton(withTitle: "Remove")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        MissionControl.removeSpace(id: tile.id) { [weak self] _ in self?.updateIndicator() }
+    }
+
+    // MARK: Keep one empty Space ready
+
+    func scheduleTidy(after delay: TimeInterval) {
+        guard config.spare else { return }
+        tidyWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.tidySpaces() }
+        tidyWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// One step at a time: add a Space when the last one gets used, or remove an empty Space that
+    /// isn't the last one or the one you're on. Repeats until there's nothing to do.
+    func tidySpaces() {
+        guard config.spare, tap != nil, !MissionControl.busy, Date() > tidyPausedUntil,
+              let display = SkyLight.cursorDisplaySpaces(), let occupied = SkyLight.occupiedSpaces() else { return }
+        let desktops = display.spaces.indices.filter { !display.spaces[$0].isFullscreen }
+        guard let last = desktops.last else { return }
+        let after: (Bool) -> Void = { [weak self] ok in
+            guard let self else { return }
+            self.updateIndicator()
+            if ok { self.scheduleTidy(after: 0.5) } else { self.tidyPausedUntil = Date().addingTimeInterval(60) }
+        }
+        if occupied.contains(display.spaces[last].id) {
+            log("spare: Space \(last + 1) is in use, adding an empty one")
+            MissionControl.addSpace(done: after)
+        } else if let empty = desktops.dropLast().first(where: { $0 != display.current && !occupied.contains(display.spaces[$0].id) }) {
+            log("spare: Space \(empty + 1) is empty, removing it")
+            MissionControl.removeSpace(id: display.spaces[empty].id, done: after)
+        }
+    }
+
+    @objc func toggleSpare() {
+        config.spare.toggle()
+        try? Config.write(wrap: config.wrap, spare: config.spare, entries: config.entries)
+        reloadConfig()
+        settings.load()
+        tidyPausedUntil = .distantPast
+        scheduleTidy(after: 0.3)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let display = SkyLight.cursorDisplaySpaces() else { strip.tiles = []; return }
+        let occupied = SkyLight.occupiedSpaces()
+        let desktops = display.spaces.filter { !$0.isFullscreen }.count
+        strip.tiles = display.spaces.enumerated().map { index, space in
+            SpacesStripView.Tile(id: space.id, number: index + 1, isCurrent: index == display.current,
+                                 occupied: occupied?.contains(space.id) ?? false,
+                                 removable: !space.isFullscreen && desktops > 1)
+        }
     }
 
     /// Scroll down = next Space (the count goes up), scroll up = previous. Down and up mean the
@@ -642,9 +1068,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for error in config.errors.prefix(8) { info("⚠︎ \(error)") }
         if autoRearrangeEnabled { info("⚠︎ \"Automatically rearrange Spaces\" is on") }
         if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+        if SkyLight.isAvailable {
+            menu.addItem(.sectionHeader(title: "Spaces"))
+            stripItem.menu?.removeItem(stripItem)   // an item lives in one menu at a time
+            menu.addItem(stripItem)
+            let spare = item("Keep One Empty Space Ready", #selector(toggleSpare))
+            spare.state = config.spare ? .on : .off
+            menu.addItem(spare)
+            menu.addItem(.separator())
+        }
         menu.addItem(item("Settings…", #selector(openSettings), key: ","))
         menu.addItem(.separator())
         menu.addItem(item("Quit Space Yeeter 3000", #selector(NSApplication.terminate(_:)), key: "q"))
+        menu.delegate = self
         statusItem.menu = menu
         settings.refreshStatus()
     }
@@ -726,6 +1162,7 @@ final class SettingsModel: ObservableObject {
 
     @Published var rows: [Row] = [] { didSet { save() } }
     @Published var wrap = true { didSet { save() } }
+    @Published var spare = false { didSet { save(); app.scheduleTidy(after: 0.3) } }
     @Published var recordingID: UUID?
     @Published var errors: [String] = []
     @Published var trusted = false
@@ -741,6 +1178,7 @@ final class SettingsModel: ObservableObject {
         let config = app.config
         rows = config.entries.map { Row(combo: $0.combo, action: $0.action) }
         wrap = config.wrap
+        spare = config.spare
         errors = config.errors
         refreshStatus()
     }
@@ -756,7 +1194,7 @@ final class SettingsModel: ObservableObject {
         guard !loading else { return }
         let entries = rows.compactMap { row in row.combo.map { (combo: $0, action: row.action) } }
         do {
-            try Config.write(wrap: wrap, entries: entries)
+            try Config.write(wrap: wrap, spare: spare, entries: entries)
         } catch {
             log("settings: save FAILED: \(error)")
         }
@@ -887,6 +1325,7 @@ struct SettingsView: View {
 
             Section("Behavior") {
                 Toggle("Next / Previous wrap around at the ends", isOn: $model.wrap)
+                Toggle("Keep one empty Space ready at the end", isOn: $model.spare)
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
             }
 
