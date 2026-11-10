@@ -6,6 +6,7 @@ Switch macOS Spaces instantly, with no sliding animation, on any hotkey you like
 - **Any key.** ⌘1, ⌃⌥→, F13, a bare key: if your keyboard can press it, you can bind it.
 - **Go to Space N, next, previous, or back** to the Space you just left.
 - **Lives in the menu bar** as a small `2/5` badge: the Space you're on, out of how many.
+  Scroll over the badge to step through Spaces: down for next, up for previous.
 - **Just one permission: Accessibility.** No Screen Recording.
 
 Requires macOS 14 or later on Apple silicon.

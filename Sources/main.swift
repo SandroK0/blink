@@ -442,6 +442,7 @@ final class Switcher {
         queue.async { self.run(action, wrap: wrap) }
     }
 
+
     private func run(_ action: Action, wrap: Bool) {
         guard let display = SkyLight.cursorDisplay() else { log("switch \(action): can't read Spaces"); return }
         let count = display.spaces.count
@@ -492,6 +493,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var configModified: Date?
     var lastTrusted: Bool?
     lazy var settings = SettingsModel(app: self)
+    var scrollTravel: CGFloat = 0   // trackpad distance scrolled over the badge since the last step
+    var lastScrollStep = Date.distantPast
+    let scrollStepDistance: CGFloat = 100    // trackpad points per Space
+    let scrollStepCooldown: TimeInterval = 0.3   // minimum time between scroll steps
     var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -504,6 +509,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                                           object: nil, queue: .main) { [weak self] _ in self?.updateIndicator() }
         // Catches the pointer moving to another display and Spaces being added or removed.
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateIndicator() }
+        // Scrolling over the badge steps through Spaces. The badge's window is ours, so a local monitor sees it.
+        NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, let window = self.statusItem.button?.window, event.window === window else { return event }
+            self.scrollOverBadge(event)
+            return nil
+        }
         reloadConfig()
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
@@ -519,6 +530,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if firstRun { openSettings() }
+    }
+
+    /// Scroll down = next Space (the count goes up), scroll up = previous. Down and up mean the
+    /// direction the content would move, so it follows your natural-scrolling setting.
+    func scrollOverBadge(_ event: NSEvent) {
+        guard event.momentumPhase.isEmpty else { return }   // ignore the trackpad's coasting after lift-off
+        if event.phase == .began { scrollTravel = 0 }
+        let delta = event.scrollingDeltaY
+        guard delta != 0 else { return }
+        if !event.hasPreciseScrollingDeltas {
+            stepFromScroll(down: delta < 0)   // mouse wheel: one Space per notch
+            return
+        }
+        scrollTravel += delta                  // trackpad: one Space per scrollStepDistance of swipe
+        if abs(scrollTravel) >= scrollStepDistance {
+            stepFromScroll(down: scrollTravel < 0)
+            scrollTravel = 0
+        }
+    }
+
+    private func stepFromScroll(down: Bool) {
+        // A fast spin or long swipe still moves one Space at a time, not all of them at once.
+        guard Date().timeIntervalSince(lastScrollStep) >= scrollStepCooldown else { return }
+        lastScrollStep = Date()
+        let action: Action = down ? .next : .prev
+        log("scroll on badge -> \(action)")
+        switcher.perform(action, wrap: config.wrap)
     }
 
     /// Menu bar shows "2/5": current Space / Spaces on the display under the pointer.
