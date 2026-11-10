@@ -247,93 +247,6 @@ struct Config {
     }
 }
 
-// MARK: - Reading Spaces (private SkyLight, read-only)
-
-enum SkyLight {
-    private static let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
-    private static func symbol<T>(_ name: String, _ type: T.Type) -> T? {
-        guard let handle, let pointer = dlsym(handle, name) else { return nil }
-        return unsafeBitCast(pointer, to: type)
-    }
-    private typealias MainConnection = @convention(c) () -> Int32
-    private typealias ManagedDisplaySpaces = @convention(c) (Int32) -> Unmanaged<CFArray>?
-    private static let mainConnection = symbol("SLSMainConnectionID", MainConnection.self)
-    private static let managedDisplaySpacesFn = symbol("SLSCopyManagedDisplaySpaces", ManagedDisplaySpaces.self)
-    static let connection: Int32 = mainConnection?() ?? 0
-
-    static var isAvailable: Bool { mainConnection != nil && managedDisplaySpacesFn != nil }
-
-    /// Ordered Space ids and the current one for the display under the mouse (the Dock acts there).
-    static func cursorDisplay() -> (uuid: String, spaces: [UInt64], current: Int)? {
-        guard let raw = managedDisplaySpacesFn?(connection)?.takeRetainedValue() as? [[String: Any]] else { return nil }
-        let cursorUUID = cursorDisplayUUID()
-        guard let dict = raw.first(where: { ($0["Display Identifier"] as? String) == cursorUUID }) ?? raw.first,
-              let uuid = dict["Display Identifier"] as? String,
-              let list = dict["Spaces"] as? [[String: Any]] else { return nil }
-        let ids = list.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-        guard let currentID = ((dict["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value,
-              let current = ids.firstIndex(of: currentID) else { return nil }
-        return (uuid, ids, current)
-    }
-
-    private static func cursorDisplayUUID() -> String? {
-        guard let uuid = CGDisplayCreateUUIDFromDisplayID(cursorDisplayID())?.takeRetainedValue() else { return nil }
-        return CFUUIDCreateString(nil, uuid) as String
-    }
-
-    static func cursorDisplayID() -> CGDirectDisplayID {
-        guard let location = CGEvent(source: nil)?.location else { return CGMainDisplayID() }
-        var id: CGDirectDisplayID = 0
-        var count: UInt32 = 0
-        CGGetDisplaysWithPoint(location, 1, &id, &count)
-        return count == 0 ? CGMainDisplayID() : id
-    }
-
-    struct SpaceInfo {
-        let id: UInt64
-        let isFullscreen: Bool   // a full-screen app's own Space
-    }
-
-    /// Like cursorDisplay(), but says which Spaces are full-screen apps.
-    static func cursorDisplaySpaces() -> (spaces: [SpaceInfo], current: Int)? {
-        guard let raw = managedDisplaySpacesFn?(connection)?.takeRetainedValue() as? [[String: Any]] else { return nil }
-        let cursorUUID = cursorDisplayUUID()
-        guard let dict = raw.first(where: { ($0["Display Identifier"] as? String) == cursorUUID }) ?? raw.first,
-              let list = dict["Spaces"] as? [[String: Any]] else { return nil }
-        let spaces = list.compactMap { entry -> SpaceInfo? in
-            guard let id = (entry["id64"] as? NSNumber)?.uint64Value else { return nil }
-            return SpaceInfo(id: id, isFullscreen: (entry["type"] as? NSNumber)?.intValue == 4)
-        }
-        guard let currentID = ((dict["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value,
-              let current = spaces.firstIndex(where: { $0.id == currentID }) else { return nil }
-        return (spaces, current)
-    }
-
-    private typealias SpacesForWindows = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
-    private static let spacesForWindowsFn = symbol("SLSCopySpacesForWindows", SpacesForWindows.self)
-
-    /// Ids of Spaces that hold at least one normal window (window bounds need no Screen Recording).
-    /// nil when it can't tell, so callers never treat an unknown Space as empty.
-    static func occupiedSpaces() -> Set<UInt64>? {
-        guard let spacesFor = spacesForWindowsFn,
-              let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
-        var occupied = Set<UInt64>()
-        for entry in info {
-            guard (entry[kCGWindowLayer as String] as? Int) == 0,
-                  (entry[kCGWindowAlpha as String] as? Double ?? 0) > 0,
-                  let id = entry[kCGWindowNumber as String] as? CGWindowID,
-                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: boundsDict),
-                  rect.width >= 60, rect.height >= 40,
-                  let spaces = spacesFor(connection, 0x7, [NSNumber(value: id)] as CFArray)?.takeRetainedValue() as? [NSNumber]
-            else { continue }
-            occupied.formUnion(spaces.map(\.uint64Value))
-        }
-        return occupied
-    }
-}
-
 // MARK: - Adding and removing Spaces (drives Mission Control's own buttons via Accessibility)
 
 /// macOS has no API for this. Mission Control's Spaces bar has an "add desktop" button and a remove
@@ -353,7 +266,7 @@ enum MissionControl {
 
     static func removeSpace(id: UInt64, done: @escaping (Bool) -> Void = { _ in }) {
         run("remove", act: { bar in
-            guard let index = SkyLight.cursorDisplaySpaces()?.spaces.firstIndex(where: { $0.id == id }),
+            guard let index = Spaces.snapshot()?.index(of: id),
                   let list = children(bar).first(where: { identifier($0) == "mc.spaces.list" }) else { return false }
             let items = children(list)
             guard index < items.count else { return false }
@@ -366,9 +279,9 @@ enum MissionControl {
         guard !busy else { log("mission control: busy, skipped \(what)"); completion(false); return }
         guard AXIsProcessTrusted() else { log("mission control: no Accessibility, skipped \(what)"); completion(false); return }
         busy = true
-        let displayID = SkyLight.cursorDisplayID()
+        let displayID = Spaces.snapshot()?.displayID ?? CGMainDisplayID()
         queue.async {
-            let before = SkyLight.cursorDisplaySpaces()?.spaces.count ?? 0
+            let before = Spaces.snapshot()?.spaces.count ?? 0
             let start = Date()
             func ms() -> Int { Int(Date().timeIntervalSince(start) * 1000) }
             var acted = false
@@ -386,7 +299,7 @@ enum MissionControl {
             phases += ", closed \(ms()) ms"
             var after = before
             for _ in 0..<20 {   // the Space list updates once Mission Control has closed
-                after = SkyLight.cursorDisplaySpaces()?.spaces.count ?? before
+                after = Spaces.snapshot()?.spaces.count ?? before
                 if check(before, after) { break }
                 usleep(25_000)
             }
@@ -772,7 +685,7 @@ enum DockSwipe {
 
 final class Switcher {
     private let queue = DispatchQueue(label: "spaceyeeter.switch")
-    private var previous: [String: Int] = [:]   // display uuid -> index we came from
+    private var previous: [String: Int] = [:]   // display uuid -> index of the Space we came from
 
     func perform(_ action: Action, wrap: Bool) {
         queue.async { self.run(action, wrap: wrap) }
@@ -780,21 +693,21 @@ final class Switcher {
 
 
     private func run(_ action: Action, wrap: Bool) {
-        guard let display = SkyLight.cursorDisplay() else { log("switch \(action): can't read Spaces"); return }
+        guard let display = Spaces.snapshot() else { log("switch \(action): can't read Spaces"); return }
         let count = display.spaces.count
-        let from = display.current
+        let from = display.currentIndex
         var to: Int
         switch action {
         case .index(let n): to = n - 1
         case .next: to = from + 1 < count ? from + 1 : (wrap ? 0 : from)
         case .prev: to = from > 0 ? from - 1 : (wrap ? count - 1 : from)
-        case .back: to = previous[display.uuid] ?? from
+        case .back: to = previous[display.displayUUID] ?? from
         }
         guard to >= 0, to < count, to != from else {
             log("switch \(action): nothing to do (on \(from + 1) of \(count))")
             return
         }
-        previous[display.uuid] = from
+        previous[display.displayUUID] = from
 
         // Post all steps at once, then confirm; retry once with whatever is left if the Dock dropped some.
         let start = Date()
@@ -804,8 +717,8 @@ final class Switcher {
             let deadline = Date().addingTimeInterval(0.6)
             while Date() < deadline {
                 usleep(3000)
-                guard let now = SkyLight.cursorDisplay(), now.uuid == display.uuid else { continue }
-                remaining = to - now.current
+                guard let now = Spaces.snapshot(), now.displayUUID == display.displayUUID else { continue }
+                remaining = to - now.currentIndex
                 if remaining == 0 {
                     log("switch \(from + 1) -> \(to + 1) of \(count): done in \(Int(Date().timeIntervalSince(start) * 1000)) ms, attempt \(attempt)")
                     return
@@ -847,7 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let firstRun = !FileManager.default.fileExists(atPath: Config.url.path)
-        log("launched, macOS \(ProcessInfo.processInfo.operatingSystemVersionString), pid \(getpid()), SkyLight \(SkyLight.isAvailable)")
+        log("launched, macOS \(ProcessInfo.processInfo.operatingSystemVersionString), pid \(getpid()), SkyLight \(Spaces.isAvailable)")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateIndicator()
         // The Dock posts this after every switch, whoever made it (us, a swipe, Mission Control).
@@ -921,20 +834,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// isn't the last one or the one you're on. Repeats until there's nothing to do.
     func tidySpaces() {
         guard config.spare, tap != nil, !MissionControl.busy, Date() > tidyPausedUntil,
-              let display = SkyLight.cursorDisplaySpaces(), let occupied = SkyLight.occupiedSpaces() else { return }
-        let desktops = display.spaces.indices.filter { !display.spaces[$0].isFullscreen }
+              let display = Spaces.snapshot(withWindows: true),
+              display.spaces.allSatisfy({ $0.hasWindows != nil }) else { return }   // never act on unknowns
+        let desktops = display.desktops
         guard let last = desktops.last else { return }
         let after: (Bool) -> Void = { [weak self] ok in
             guard let self else { return }
             self.updateIndicator()
             if ok { self.scheduleTidy(after: 0.5) } else { self.tidyPausedUntil = Date().addingTimeInterval(60) }
         }
-        if occupied.contains(display.spaces[last].id) {
-            log("spare: Space \(last + 1) is in use, adding an empty one")
+        if last.hasWindows == true {
+            log("spare: Space \(last.number) is in use, adding an empty one")
             MissionControl.addSpace(done: after)
-        } else if let empty = desktops.dropLast().first(where: { $0 != display.current && !occupied.contains(display.spaces[$0].id) }) {
-            log("spare: Space \(empty + 1) is empty, removing it")
-            MissionControl.removeSpace(id: display.spaces[empty].id, done: after)
+        } else if let empty = desktops.dropLast().first(where: { $0.id != display.current.id && $0.hasWindows == false }) {
+            log("spare: Space \(empty.number) is empty, removing it")
+            MissionControl.removeSpace(id: empty.id, done: after)
         }
     }
 
@@ -948,13 +862,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let display = SkyLight.cursorDisplaySpaces() else { strip.tiles = []; return }
-        let occupied = SkyLight.occupiedSpaces()
-        let desktops = display.spaces.filter { !$0.isFullscreen }.count
-        strip.tiles = display.spaces.enumerated().map { index, space in
-            SpacesStripView.Tile(id: space.id, number: index + 1, isCurrent: index == display.current,
-                                 occupied: occupied?.contains(space.id) ?? false,
-                                 removable: !space.isFullscreen && desktops > 1)
+        guard let display = Spaces.snapshot(withWindows: true) else { strip.tiles = []; return }
+        let canRemove = display.desktops.count > 1
+        strip.tiles = display.spaces.map { space in
+            SpacesStripView.Tile(id: space.id, number: space.number, isCurrent: space.id == display.current.id,
+                                 occupied: space.hasWindows ?? false,
+                                 removable: space.kind == .desktop && canRemove)
         }
     }
 
@@ -988,14 +901,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Menu bar shows "2/5": current Space / Spaces on the display under the pointer.
     func updateIndicator() {
         guard let button = statusItem.button else { return }
-        guard let display = SkyLight.cursorDisplay() else {
+        guard let display = Spaces.snapshot() else {
             if button.image == nil {
                 button.title = ""
                 button.image = NSImage(systemSymbolName: "rectangle.2.swap", accessibilityDescription: "Space Yeeter 3000")
             }
             return
         }
-        let text = "\(display.current + 1)/\(display.spaces.count)"
+        let text = "\(display.current.number)/\(display.spaces.count)"
         guard button.title != text || button.image != nil else { return }
         button.image = nil
         button.attributedTitle = NSAttributedString(string: text, attributes: [
@@ -1059,7 +972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func rebuildMenu() {
         let menu = NSMenu()
         func info(_ title: String) { let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""); item.isEnabled = false; menu.addItem(item) }
-        if !SkyLight.isAvailable { info("⚠︎ Can't read Spaces on this macOS version") }
+        if !Spaces.isAvailable { info("⚠︎ Can't read Spaces on this macOS version") }
         if tap == nil {
             info("⚠︎ Needs Accessibility permission")
             menu.addItem(item("Open Accessibility Settings…", #selector(openAccessibility)))
@@ -1068,7 +981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for error in config.errors.prefix(8) { info("⚠︎ \(error)") }
         if autoRearrangeEnabled { info("⚠︎ \"Automatically rearrange Spaces\" is on") }
         if menu.numberOfItems > 0 { menu.addItem(.separator()) }
-        if SkyLight.isAvailable {
+        if Spaces.isAvailable {
             menu.addItem(.sectionHeader(title: "Spaces"))
             stripItem.menu?.removeItem(stripItem)   // an item lives in one menu at a time
             menu.addItem(stripItem)
@@ -1187,7 +1100,7 @@ final class SettingsModel: ObservableObject {
         trusted = app.tap != nil
         autoRearrange = app.autoRearrangeEnabled
         launchAtLogin = SMAppService.mainApp.status == .enabled
-        spaceCount = SkyLight.cursorDisplay()?.spaces.count ?? 0
+        spaceCount = Spaces.snapshot()?.spaces.count ?? 0
     }
 
     private func save() {
@@ -1404,8 +1317,14 @@ if CommandLine.arguments.dropFirst().first == "--check" {
         try? text.write(to: temp, atomically: true, encoding: .utf8)
         config = Config.parse(contentsOf: temp)
     }
-    print("SkyLight available: \(SkyLight.isAvailable)")
-    if let d = SkyLight.cursorDisplay() { print("Display \(d.uuid): \(d.spaces.count) Spaces, on #\(d.current + 1)") }
+    print("SkyLight available: \(Spaces.isAvailable)")
+    if let d = Spaces.snapshot(withWindows: true) {
+        print("Display \(d.displayUUID): \(d.spaces.count) Spaces, on #\(d.current.number)")
+        for space in d.spaces {
+            let windows = space.hasWindows.map { $0 ? "has windows" : "empty" } ?? "windows unknown"
+            print("  Space \(space.number): \(space.kind == .fullScreen ? "full-screen" : "desktop"), \(windows)")
+        }
+    }
     print("Accessibility granted: \(AXIsProcessTrusted())")
     print("wrap = \(config.wrap)")
     for (combo, action) in config.bindings.sorted(by: { $0.key.text < $1.key.text }) { print("\(combo.text) = \(action)") }

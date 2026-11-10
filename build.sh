@@ -1,14 +1,21 @@
 #!/bin/sh
 # Builds "Space Yeeter 3000.app" next to this script. Pass --install to copy it to /Applications.
+# Pass "test" to build and run the tests instead.
 set -eu
 cd "$(dirname "$0")"
+
+if [ "${1:-}" = "test" ]; then
+    mkdir -p build
+    swiftc -swift-version 5 -target arm64-apple-macos14 -parse-as-library Sources/Spaces.swift Tests/*.swift -o build/tests
+    exec build/tests
+fi
 
 APP="build/Space Yeeter 3000.app"
 INSTALLED="/Applications/Space Yeeter 3000.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
-swiftc -O -swift-version 5 -target arm64-apple-macos14 Sources/main.swift -o "$APP/Contents/MacOS/SpaceYeeter"
+swiftc -O -swift-version 5 -target arm64-apple-macos14 Sources/*.swift -o "$APP/Contents/MacOS/SpaceYeeter"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

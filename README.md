@@ -100,8 +100,9 @@ To check your setup from a terminal, print the parsed config and the Spaces the 
 
 ## Building
 
-`build.sh` compiles `Sources/main.swift` with `swiftc`, so you need the Xcode command line tools.
-No Xcode project is involved.
+`build.sh` compiles `Sources/*.swift` with `swiftc`, so you need the Xcode command line tools.
+No Xcode project is involved. `./build.sh test` builds and runs the tests in `Tests/`.
+Domain terms are in [GLOSSARY.md](GLOSSARY.md).
 
 The app is signed with a certificate the script creates once and stores in its own keychain at
 `~/Library/Application Support/SpaceYeeter/signing`. Your login keychain isn't touched. Because the
