@@ -82,6 +82,51 @@ struct SpacesTests {
         let sticky = Spaces.spacesWithWindows(windows: [window(6)], spacesForWindow: { lookup[$0] })
         check(sticky == [10, 11, 12, 13], "a window on all Spaces marks every Space")
 
+        // Window switcher: which windows, and in what order
+        func owned(_ id: CGWindowID, by pid: Int, layer: Int = 0) -> [String: Any] {
+            var entry = window(id, layer: layer)
+            entry[kCGWindowOwnerPID as String] = pid
+            return entry
+        }
+        let windowSpaces: [CGWindowID: [UInt64]] = [1: [10], 2: [11], 3: [11], 4: [20], 5: [10, 11, 13], 6: [13]]
+        let list = Windows.parse(windowList: [owned(1, by: 100), owned(2, by: 100), owned(3, by: 200), owned(4, by: 200),
+                                              owned(5, by: 100), owned(6, by: 300), owned(7, by: 200), owned(8, by: 100, layer: 25)],
+                                 apps: [100: "Chrome", 200: "Notes"], currentSpaces: [11, 20],
+                                 spacesForWindow: { windowSpaces[$0] })
+        check(list.map(\.id) == [1, 2, 3, 4, 5, 7], "keeps normal windows of listed apps, in list order")
+        check(list.first { $0.id == 1 }?.appName == "Chrome", "names the owning app")
+        check(list.first { $0.id == 5 }?.spaceID == 11, "a window on several Spaces belongs to the current one")
+        check(list.first { $0.id == 7 }?.spaceID == nil, "unknown Space stays nil")
+
+        let snapLaptop = Spaces.parse(managedDisplays: [laptop], displayUUID: "LAPTOP", displayID: 1, windowSpaces: nil)!
+        let snapMonitor = Spaces.parse(managedDisplays: [monitor], displayUUID: "MONITOR", displayID: 2, windowSpaces: nil)!
+        let groups = Windows.group(list, displays: [snapLaptop, snapMonitor])
+        check(groups.map(\.title) == ["This Space", "Space 1", "Space 1 · other display", "Other"],
+              "current Space first, then this display's others, then other displays, then unplaced")
+        check(groups[0].windows.map(\.id) == [2, 3, 5], "keeps front-to-back order inside a Space")
+        check(groups.flatMap(\.windows).count == list.count, "every window appears exactly once")
+        check(Windows.group([], displays: [snapLaptop]).isEmpty, "no windows, no groups")
+
+        // Which windows the switcher lists
+        let big = AppWindow(id: 1, pid: 1, appName: "A", spaceID: 11, size: CGSize(width: 1200, height: 800))
+        let strip = AppWindow(id: 2, pid: 1, appName: "A", spaceID: 11, size: CGSize(width: 1920, height: 41))
+        let nowhere = AppWindow(id: 3, pid: 1, appName: "A", spaceID: nil, size: CGSize(width: 800, height: 600))
+        check(Windows.isListed(big, nil, onCurrentSpace: true), "unchecked big window on a Space is listed")
+        check(!Windows.isListed(strip, nil, onCurrentSpace: false), "unchecked toolbar strip is left out")
+        check(!Windows.isListed(big, .notWindow, onCurrentSpace: false), "a panel or popup is left out")
+        check(Windows.isListed(big, .notFound, onCurrentSpace: false), "a window an app won't name on another Space is kept")
+        check(!Windows.isListed(big, .notFound, onCurrentSpace: true), "on the current Space every real window is findable")
+        check(!Windows.isListed(nowhere, .window(minimized: false), onCurrentSpace: false), "a hidden window on no Space is left out")
+        check(Windows.isListed(nowhere, .window(minimized: true), onCurrentSpace: false), "a minimized window is listed")
+        check(Windows.isListed(strip, .window(minimized: false), onCurrentSpace: true), "a confirmed window counts at any size")
+
+        // Most recently used first
+        let a = AppWindow(id: 1, pid: 1, appName: "A", spaceID: 11), b = AppWindow(id: 2, pid: 1, appName: "A", spaceID: 11)
+        let c = AppWindow(id: 3, pid: 1, appName: "A", spaceID: 11), d = AppWindow(id: 4, pid: 1, appName: "A", spaceID: 11)
+        check(Windows.byRecency([a, b, c, d], recent: [3, 1]).map(\.id) == [3, 1, 2, 4], "used windows first, newest first, the rest in order")
+        check(Windows.byRecency([a, b], recent: []).map(\.id) == [1, 2], "nothing used yet keeps the order")
+        check(Windows.byRecency([a, b], recent: [9, 2]).map(\.id) == [2, 1], "ids of closed windows are ignored")
+
         print(failures == 0 ? "All \(count) checks passed" : "\(failures) of \(count) checks FAILED")
         exit(failures == 0 ? 0 : 1)
     }

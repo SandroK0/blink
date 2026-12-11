@@ -28,3 +28,10 @@ Unknown (nil) is a separate state from "no", and nothing may treat unknown as em
 **Badge**: the `2/5` status item in the menu bar.
 
 **Space strip**: the row of Space tiles in the menu, used to switch to, add and remove Spaces.
+
+**Window switcher**: the ⌥Tab panel listing every window of every regular app, one row per window,
+grouped by Space. Bound with the `windows` action.
+
+**Window check**: what Accessibility says about a window: a real window (and whether it's
+minimized), not a window (a panel, a toolbar strip, a popup), or not found (the app doesn't answer
+for windows on other Spaces). Decides whether the window switcher lists it.

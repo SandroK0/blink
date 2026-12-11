@@ -46,6 +46,31 @@ enum Spaces {
                      windowSpaces: withWindows ? windowSpaces() : nil)
     }
 
+    /// Every display's Spaces, the display under the pointer first. Window info is not filled in.
+    static func allSnapshots() -> [SpaceSnapshot] {
+        guard let raw = managedDisplaySpacesFn?(connection)?.takeRetainedValue() as? [[String: Any]] else { return [] }
+        let pointer = uuid(of: cursorDisplayID())
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(16, &displays, &count)
+        let ids = Dictionary(displays.prefix(Int(count)).compactMap { id in uuid(of: id).map { ($0, id) } },
+                             uniquingKeysWith: { first, _ in first })
+        let snapshots = raw.compactMap { display -> SpaceSnapshot? in
+            guard let uuid = display["Display Identifier"] as? String else { return nil }
+            return parse(managedDisplays: [display], displayUUID: uuid, displayID: ids[uuid] ?? CGMainDisplayID(), windowSpaces: nil)
+        }
+        // With one shared set of Spaces macOS reports a single "Main" display: that's the pointer's.
+        return snapshots.filter { $0.displayUUID == pointer } + snapshots.filter { $0.displayUUID != pointer }
+    }
+
+    /// The Spaces a window is on: one, several for a window on all Spaces, nil when macOS can't tell.
+    static func spaceIDs(ofWindow id: CGWindowID) -> [UInt64]? {
+        guard let spacesFor = spacesForWindowsFn,
+              let ids = spacesFor(connection, 0x7, [NSNumber(value: id)] as CFArray)?.takeRetainedValue() as? [NSNumber],
+              !ids.isEmpty else { return nil }
+        return ids.map(\.uint64Value)
+    }
+
     // MARK: Internal seam (pure; the tests drive these with fixtures)
 
     /// Builds a snapshot from `SLSCopyManagedDisplaySpaces` output. Picks the display whose
@@ -73,16 +98,21 @@ enum Spaces {
     static func spacesWithWindows(windows: [[String: Any]], spacesForWindow: (CGWindowID) -> [UInt64]?) -> Set<UInt64> {
         var result = Set<UInt64>()
         for entry in windows {
-            guard (entry[kCGWindowLayer as String] as? Int) == 0,
-                  (entry[kCGWindowAlpha as String] as? Double ?? 0) > 0,
-                  let id = entry[kCGWindowNumber as String] as? CGWindowID,
-                  let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: boundsDict),
-                  rect.width >= 60, rect.height >= 40,
-                  let spaces = spacesForWindow(id) else { continue }
+            guard let id = normalWindowID(entry), let spaces = spacesForWindow(id) else { continue }
             result.formUnion(spaces)
         }
         return result
+    }
+
+    /// The window's id if it's a normal window (layer 0, visible, at least 60×40), else nil.
+    static func normalWindowID(_ entry: [String: Any]) -> CGWindowID? {
+        guard (entry[kCGWindowLayer as String] as? Int) == 0,
+              (entry[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+              let id = entry[kCGWindowNumber as String] as? CGWindowID,
+              let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: boundsDict),
+              rect.width >= 60, rect.height >= 40 else { return nil }
+        return id
     }
 
     // MARK: System access

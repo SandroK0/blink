@@ -1,4 +1,4 @@
-// Space Yeeter 3000: instant macOS Space switching on any hotkey. No animation, no Screen Recording.
+// Blink: instant macOS Space switching on any hotkey. No animation, no Screen Recording.
 //
 // The instant-switch trick (a synthetic Dock swipe with near-zero travel and a strong fling) is
 // adapted from Spacewalk by InsaneArts (MIT License, https://github.com/InsaneArts/Spacewalk),
@@ -9,10 +9,10 @@ import ApplicationServices
 import ServiceManagement
 import SwiftUI
 
-// MARK: - Log (~/Library/Logs/SpaceYeeter.log)
+// MARK: - Log (~/Library/Logs/Blink.log)
 
-let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/SpaceYeeter.log")
-let logQueue = DispatchQueue(label: "spaceyeeter.log")
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Blink.log")
+let logQueue = DispatchQueue(label: "blink.log")
 
 func log(_ message: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
@@ -135,7 +135,7 @@ struct Combo: Hashable {
 // MARK: - Config
 
 enum Action: Hashable {
-    case index(Int), next, prev, back
+    case index(Int), next, prev, back, windows
 
     var configText: String {
         switch self {
@@ -143,6 +143,7 @@ enum Action: Hashable {
         case .next: return "next"
         case .prev: return "prev"
         case .back: return "back"
+        case .windows: return "windows"
         }
     }
 
@@ -151,6 +152,7 @@ enum Action: Hashable {
         case "next": self = .next
         case "prev", "previous": self = .prev
         case "back": self = .back
+        case "windows": self = .windows
         default:
             guard let n = Int(text), n >= 1 else { return nil }
             self = .index(n)
@@ -163,22 +165,25 @@ struct Config {
     var entries: [(combo: Combo, action: Action)] = []   // file order, duplicates included
     var wrap = true
     var spare = false   // keep one empty Space ready at the end
+    var switcher = true  // the window switcher answers its key (off: the key goes to the app in front)
     var errors: [String] = []
 
-    static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/spaceyeeter")
+    static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/blink")
     static let url = directory.appendingPathComponent("config")
 
     static let defaultText = """
-    # Space Yeeter 3000 config. One binding per line:   keys = action
+    # Blink config. One binding per line:   keys = action
     #
     # Keys:     modifiers joined with '-', key last.  e.g.  cmd-1   cmd-alt-right   f13   ctrl-shift-keycode:105
     #           Modifiers: cmd, alt (opt), ctrl, shift. Any key works, with or without modifiers.
     #           Easier: menu bar icon > "Settings…" records keys for you and edits this file.
-    # Actions:  a Space number (1, 2, 3 … in Mission Control order), next, prev, back (the Space you came from)
+    # Actions:  a Space number (1, 2, 3 … in Mission Control order), next, prev, back (the Space you came from),
+    #           windows (the window switcher: hold the modifiers, tap the key to step, let go to pick)
     #
     # Saved changes are picked up automatically.
 
     wrap = true
+    switcher = true   # the window switcher; false lets its key through to the app in front
 
     ctrl-alt-1 = 1
     ctrl-alt-2 = 2
@@ -192,16 +197,11 @@ struct Config {
     ctrl-alt-left = prev
     ctrl-alt-right = next
     ctrl-alt-tab = back
+    alt-tab = windows
 
     """
 
-    /// Where the config lived when the app was called InstaSpace.
-    static let oldDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/instaspace")
-
     static func load() -> Config {
-        if !FileManager.default.fileExists(atPath: directory.path), FileManager.default.fileExists(atPath: oldDirectory.path) {
-            try? FileManager.default.moveItem(at: oldDirectory, to: directory)
-        }
         if !FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try? defaultText.write(to: url, atomically: true, encoding: .utf8)
@@ -229,6 +229,10 @@ struct Config {
                 config.spare = ["true", "yes", "on", "1"].contains(sides[1].lowercased())
                 continue
             }
+            if sides[0].lowercased() == "switcher" {
+                config.switcher = ["true", "yes", "on", "1"].contains(sides[1].lowercased())
+                continue
+            }
             guard let combo = Combo(sides[0]) else { config.errors.append("Line \(number + 1): unknown keys '\(sides[0])'"); continue }
             guard let action = Action(sides[1]) else { config.errors.append("Line \(number + 1): unknown action '\(sides[1])'"); continue }
             config.bindings[combo] = action
@@ -238,9 +242,9 @@ struct Config {
     }
 
     /// Rewrites the file from the Settings window. Keeps the comment header; drops hand-written comments.
-    static func write(wrap: Bool, spare: Bool, entries: [(combo: Combo, action: Action)]) throws {
+    static func write(wrap: Bool, spare: Bool, switcher: Bool, entries: [(combo: Combo, action: Action)]) throws {
         let header = defaultText.components(separatedBy: "\n").prefix { $0.hasPrefix("#") }.joined(separator: "\n")
-        var text = header + "\n\nwrap = \(wrap)\nspare = \(spare)\n\n"
+        var text = header + "\n\nwrap = \(wrap)\nspare = \(spare)\nswitcher = \(switcher)\n\n"
         for entry in entries { text += "\(entry.combo.text) = \(entry.action.configText)\n" }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try text.write(to: url, atomically: true, encoding: .utf8)
@@ -253,7 +257,7 @@ struct Config {
 /// action on each desktop, reachable through the Dock's accessibility tree, so: open Mission Control,
 /// press, close. It shows Mission Control for about half a second.
 enum MissionControl {
-    private static let queue = DispatchQueue(label: "spaceyeeter.missioncontrol")
+    private static let queue = DispatchQueue(label: "blink.missioncontrol")
     /// Main thread only.
     private(set) static var busy = false
 
@@ -684,11 +688,15 @@ enum DockSwipe {
 // MARK: - Switching
 
 final class Switcher {
-    private let queue = DispatchQueue(label: "spaceyeeter.switch")
+    private let queue = DispatchQueue(label: "blink.switch")
     private var previous: [String: Int] = [:]   // display uuid -> index of the Space we came from
 
-    func perform(_ action: Action, wrap: Bool) {
-        queue.async { self.run(action, wrap: wrap) }
+    /// `done` runs on the main queue once the switch has landed or given up.
+    func perform(_ action: Action, wrap: Bool, done: (() -> Void)? = nil) {
+        queue.async {
+            self.run(action, wrap: wrap)
+            if let done { DispatchQueue.main.async(execute: done) }
+        }
     }
 
 
@@ -702,6 +710,7 @@ final class Switcher {
         case .next: to = from + 1 < count ? from + 1 : (wrap ? 0 : from)
         case .prev: to = from > 0 ? from - 1 : (wrap ? count - 1 : from)
         case .back: to = previous[display.displayUUID] ?? from
+        case .windows: return
         }
         guard to >= 0, to < count, to != from else {
             log("switch \(action): nothing to do (on \(from + 1) of \(count))")
@@ -734,6 +743,7 @@ final class Switcher {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     var config = Config()
     let switcher = Switcher()
+    let windowSwitcher = WindowSwitcher()
     var tap: CFMachPort?
     var swallowedKeyUps = Set<UInt16>()
     /// Set while the Settings window records a shortcut: the next key press goes here, not to a switch.
@@ -768,6 +778,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                                           object: nil, queue: .main) { [weak self] _ in
             self?.updateIndicator()
             self?.scheduleTidy(after: 1)
+        }
+        // Keeps the window switcher's most-recent order: note the window you land in, a moment
+        // after its app comes forward (by then it has a focused window).
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.windowSwitcher.noteFocusedWindow() }
         }
         // Catches the pointer moving to another display and Spaces being added or removed.
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateIndicator() }
@@ -804,19 +820,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             MissionControl.addSpace { _ in self.updateIndicator() }
         }
         strip.onRemove = { [weak self] tile in self?.removeSpace(tile) }
+        windowSwitcher.goToSpace = { [weak self] number, done in
+            guard let self else { return done() }
+            self.switcher.perform(.index(number), wrap: self.config.wrap, done: done)
+        }
     }
 
     func removeSpace(_ tile: SpacesStripView.Tile) {
         guard tap != nil else { openAccessibility(); return }
-        if tile.occupied {
-            let alert = NSAlert()
-            alert.messageText = "Remove Space \(tile.number)?"
-            alert.informativeText = "It has windows on it. macOS will move them to a neighbouring Space."
-            alert.addButton(withTitle: "Remove")
-            alert.addButton(withTitle: "Cancel")
-            NSApp.activate(ignoringOtherApps: true)
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
         MissionControl.removeSpace(id: tile.id) { [weak self] _ in self?.updateIndicator() }
     }
 
@@ -854,11 +865,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func toggleSpare() {
         config.spare.toggle()
-        try? Config.write(wrap: config.wrap, spare: config.spare, entries: config.entries)
+        try? Config.write(wrap: config.wrap, spare: config.spare, switcher: config.switcher, entries: config.entries)
         reloadConfig()
         settings.load()
         tidyPausedUntil = .distantPast
         scheduleTidy(after: 0.3)
+    }
+
+    @objc func toggleSwitcher() {
+        config.switcher.toggle()
+        try? Config.write(wrap: config.wrap, spare: config.spare, switcher: config.switcher, entries: config.entries)
+        reloadConfig()
+        settings.load()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -898,13 +916,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switcher.perform(action, wrap: config.wrap)
     }
 
+    /// The app icon's dot, dash, dot, for when the Spaces can't be read. A template, so macOS colors it.
+    private static let menuBarIcon: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 0.5, y: 6.5, width: 5, height: 5)).fill()
+            NSBezierPath(roundedRect: NSRect(x: 7, y: 8, width: 4, height: 2), xRadius: 1, yRadius: 1).fill()
+            NSBezierPath(ovalIn: NSRect(x: 12.5, y: 6.5, width: 5, height: 5)).fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Blink"
+        return image
+    }()
+
     /// Menu bar shows "2/5": current Space / Spaces on the display under the pointer.
     func updateIndicator() {
         guard let button = statusItem.button else { return }
         guard let display = Spaces.snapshot() else {
             if button.image == nil {
                 button.title = ""
-                button.image = NSImage(systemSymbolName: "rectangle.2.swap", accessibilityDescription: "Space Yeeter 3000")
+                button.image = Self.menuBarIcon
             }
             return
         }
@@ -922,6 +954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if trusted != lastTrusted { log("Accessibility trusted: \(trusted)"); lastTrusted = trusted }
         guard trusted else { rebuildMenu(); return }
         let mask = CGEventMask(1 << CGEventType.keyDown.rawValue) | CGEventMask(1 << CGEventType.keyUp.rawValue)
+            | CGEventMask(1 << CGEventType.flagsChanged.rawValue)   // the window switcher picks when modifiers are let go
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                            eventsOfInterest: mask, callback: tapCallback, userInfo: nil) else {
             log("event tap: creation FAILED although trusted")
@@ -942,11 +975,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return event
         }
+        if type == .flagsChanged {
+            if windowSwitcher.isOpen { windowSwitcher.modifiersChanged(event.flags) }
+            return event
+        }
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         if type == .keyUp {
             return swallowedKeyUps.remove(keyCode) != nil ? nil : event
         }
         guard type == .keyDown else { return event }
+        if windowSwitcher.isOpen {
+            swallowedKeyUps.insert(keyCode)
+            windowSwitcher.key(keyCode, flags: event.flags)
+            return nil
+        }
         let combo = Combo(keyCode: keyCode, flags: event.flags)
         if let recorder {
             self.recorder = nil
@@ -954,9 +996,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async { recorder(combo) }
             return nil
         }
-        guard let action = config.bindings[combo] else { return event }
+        // The window switcher's keys with Shift added open it going backwards, as with ⌘⇧Tab.
+        let unshifted = Combo(keyCode: keyCode, flags: event.flags.subtracting(.maskShift))
+        if config.switcher, config.bindings[combo] == nil, combo != unshifted, config.bindings[unshifted] == .windows {
+            swallowedKeyUps.insert(keyCode)
+            windowSwitcher.open(trigger: unshifted, backwards: true)
+            return nil
+        }
+        guard let action = config.bindings[combo], action != .windows || config.switcher else { return event }
         log("key \(combo.text) -> \(action)")
         swallowedKeyUps.insert(keyCode)
+        if action == .windows {
+            windowSwitcher.open(trigger: combo, backwards: false)
+            return nil
+        }
         if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
             switcher.perform(action, wrap: config.wrap)
         }
@@ -988,11 +1041,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let spare = item("Keep One Empty Space Ready", #selector(toggleSpare))
             spare.state = config.spare ? .on : .off
             menu.addItem(spare)
+            let switcherItem = item("Window Switcher", #selector(toggleSwitcher))
+            switcherItem.state = config.switcher ? .on : .off
+            menu.addItem(switcherItem)
             menu.addItem(.separator())
         }
         menu.addItem(item("Settings…", #selector(openSettings), key: ","))
         menu.addItem(.separator())
-        menu.addItem(item("Quit Space Yeeter 3000", #selector(NSApplication.terminate(_:)), key: "q"))
+        menu.addItem(item("Quit Blink", #selector(NSApplication.terminate(_:)), key: "q"))
         menu.delegate = self
         statusItem.menu = menu
         settings.refreshStatus()
@@ -1001,7 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func openSettings() {
         if settingsWindow == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(model: settings)))
-            window.title = "Space Yeeter 3000 Settings"
+            window.title = "Blink Settings"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -1076,6 +1132,7 @@ final class SettingsModel: ObservableObject {
     @Published var rows: [Row] = [] { didSet { save() } }
     @Published var wrap = true { didSet { save() } }
     @Published var spare = false { didSet { save(); app.scheduleTidy(after: 0.3) } }
+    @Published var switcher = true { didSet { save() } }
     @Published var recordingID: UUID?
     @Published var errors: [String] = []
     @Published var trusted = false
@@ -1092,6 +1149,7 @@ final class SettingsModel: ObservableObject {
         rows = config.entries.map { Row(combo: $0.combo, action: $0.action) }
         wrap = config.wrap
         spare = config.spare
+        switcher = config.switcher
         errors = config.errors
         refreshStatus()
     }
@@ -1107,7 +1165,7 @@ final class SettingsModel: ObservableObject {
         guard !loading else { return }
         let entries = rows.compactMap { row in row.combo.map { (combo: $0, action: row.action) } }
         do {
-            try Config.write(wrap: wrap, spare: spare, entries: entries)
+            try Config.write(wrap: wrap, spare: spare, switcher: switcher, entries: entries)
         } catch {
             log("settings: save FAILED: \(error)")
         }
@@ -1239,6 +1297,7 @@ struct SettingsView: View {
             Section("Behavior") {
                 Toggle("Next / Previous wrap around at the ends", isOn: $model.wrap)
                 Toggle("Keep one empty Space ready at the end", isOn: $model.spare)
+                Toggle("Window switcher (its hotkey shows every window, grouped by Space)", isOn: $model.switcher)
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
             }
 
@@ -1291,6 +1350,8 @@ struct HotkeyRow: View {
                 Text("Next Space").tag(Action.next)
                 Text("Previous Space").tag(Action.prev)
                 Text("Back to last Space").tag(Action.back)
+                Divider()
+                Text("Window Switcher").tag(Action.windows)
             }
             .labelsHidden()
 
@@ -1309,11 +1370,29 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     return nil
 }
 
-// `SpaceYeeter --check [file]`: print the parsed config and the Spaces it sees, then exit.
+// `Blink --windows`: print the windows the window switcher would show, then exit.
+if CommandLine.arguments.dropFirst().first == "--windows" {
+    // Everything CoreGraphics reports, so the check also shows what the switcher leaves out.
+    let displays = Spaces.allSnapshots()
+    let windows = Windows.all(displays: displays)
+    Windows.resolveNow(windows)
+    let listed = Set(Windows.withKnownDetails(windows, displays: displays).map(\.id))
+    print("Accessibility granted: \(AXIsProcessTrusted())   (- = left out of the switcher)")
+    for group in Windows.group(Windows.withKnownDetails(windows, displays: displays, keepAll: true), displays: displays) {
+        print(group.title)
+        for window in group.windows {
+            let mark = listed.contains(window.id) ? "  " : "- "
+            print("\(mark)\(window.appName): \(window.title ?? "(no title)")  [\(window.id), \(Int(window.size.width))×\(Int(window.size.height)), \(Windows.debugInfo(window.id))]")
+        }
+    }
+    exit(0)
+}
+
+// `Blink --check [file]`: print the parsed config and the Spaces it sees, then exit.
 if CommandLine.arguments.dropFirst().first == "--check" {
     var config = Config.load()
     if CommandLine.arguments.count > 2, let text = try? String(contentsOfFile: CommandLine.arguments[2], encoding: .utf8) {
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("spaceyeeter-check")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("blink-check")
         try? text.write(to: temp, atomically: true, encoding: .utf8)
         config = Config.parse(contentsOf: temp)
     }
